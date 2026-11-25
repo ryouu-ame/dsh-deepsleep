@@ -1,0 +1,60 @@
+{
+  "name": "dsh-deepsleep",
+  "version": "0.8.2",
+  "description": "Sleep workflow with per-conversation membership, Host-driven composer freezing, and KRD state tracking.",
+  "license": "MIT",
+  "author": "dsh-deepsleep contributors",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/ryouu-ame/dsh-deepsleep.git"
+  },
+  "homepage": "https://github.com/ryouu-ame/dsh-deepsleep#readme",
+  "bugs": {
+    "url": "https://github.com/ryouu-ame/dsh-deepsleep/issues"
+  },
+  "keywords": [
+    "deepseek-harness",
+    "dsh-plugin",
+    "dsh-bundle",
+    "context-management",
+    "memory"
+  ],
+  "type": "module",
+  "main": "./index.js",
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client.js",
+    "./icon": "./icon.svg",
+    "./locale/*.json": "./locale/*.json"
+  },
+  "files": [
+    "index.js",
+    "client.js",
+    "cordis.patch.yml",
+    ".data/logic.json",
+    "src/**/*.js",
+    "icon.svg",
+    "locale/*.json"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": [
+        "@deepseek-ai/dsh-client-locale",
+        "@deepseek-ai/dsh-client-ui-settings",
+        "@deepseek-ai/dsh-client-ui-plugin-manager",
+        "@deepseek-ai/dsh-client-ui-conversation",
+        "@deepseek-ai/dsh-api-gateway"
+      ]
+    }
+  },
+  "peerDependencies": {
+    "@deepseek-ai/cordis": "*",
+    "@deepseek-ai/schemastery": "*",
+    "@deepseek-ai/dsh-typert-protocol": "*"
+  }
+}

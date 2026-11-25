@@ -1,0 +1,22 @@
+# Runtime traces (created next to index.js while the plugin runs)
+.debug.log
+*.log
+
+# Local development notes and conversation backups — private, never publish
+BackUp/
+
+# IDE / editor
+.idea/
+.vscode/
+
+# Dependencies
+node_modules/
+
+# DSH memory written when the repository is used as a session working directory
+.deepsleep/
+
+# Secrets and OS noise
+.env
+.env.*
+.DS_Store
+Thumbs.db

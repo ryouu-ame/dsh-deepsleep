@@ -1,0 +1,6 @@
+- insert:
+    - id: dsh-deepsleep
+      name: 'dsh-deepsleep'
+      config:
+        live: false
+        activeSessions: []
