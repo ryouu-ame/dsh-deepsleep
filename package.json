@@ -1,6 +1,6 @@
 {
   "name": "dsh-deepsleep",
-  "version": "0.8.2",
+  "version": "0.9.0",
   "description": "Sleep workflow with per-conversation membership, Host-driven composer freezing, and KRD state tracking.",
   "license": "MIT",
   "author": "dsh-deepsleep contributors",

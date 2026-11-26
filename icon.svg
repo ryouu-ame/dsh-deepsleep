@@ -1,4 +1,28 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none">
-  <rect x="2.75" y="6.75" width="18.5" height="10.5" rx="5.25" stroke="currentColor" stroke-width="1.5"/>
-  <circle cx="16.5" cy="12" r="3" fill="currentColor"/>
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink"
+     viewBox="0 0 200 200" width="200" height="200" role="img" aria-label="两个手绘风格的字母 z">
+  <defs>
+    <!-- 同一个 z 字形，大小两处复用：笔画带轻微起伏，转角为大圆角 -->
+    <path id="zglyph"
+          d="M 12 19
+             C 36 14 70 16 88 15.5
+             C 98 15 100 24 93 31
+             C 74 47 48 65 27 81
+             C 19 87 21 95 31 95
+             C 54 96 80 94 102 95"
+          fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+
+    <filter id="softShadow" x="-30%" y="-30%" width="160%" height="160%">
+      <feDropShadow dx="1.5" dy="3.5" stdDeviation="3.2" flood-color="#1B1F3B" flood-opacity="0.16"/>
+    </filter>
+  </defs>
+
+  <!-- 左下：较大的 z，略微前倾 -->
+  <g filter="url(#softShadow)" transform="translate(15.4 82.5) rotate(-3) scale(1)">
+    <use href="#zglyph" xlink:href="#zglyph" stroke="#5874FD" stroke-width="15.5"/>
+  </g>
+
+  <!-- 右上：较小的 z，反向微倾，与大字形成呼应 -->
+  <g filter="url(#softShadow)" transform="translate(116.5 11.5) rotate(8) scale(0.58)">
+    <use href="#zglyph" xlink:href="#zglyph" stroke="#5874FD" stroke-width="16"/>
+  </g>
 </svg>

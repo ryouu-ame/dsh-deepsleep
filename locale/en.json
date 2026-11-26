@@ -1,6 +1,6 @@
 {
   "meta": {
-    "title": "Deep sleep",
+    "title": "deepsleep",
     "description": "Adds a live toggle, a per-session deepsleep switch, a sleep button, five fatigue metrics, and sleep prompts to the session header. Sleeping writes knowledge and event memory under .deepsleep, folds the conversation into a summary, and resumes from it. Automatic sleeping runs only while the live toggle is on."
   }
 }

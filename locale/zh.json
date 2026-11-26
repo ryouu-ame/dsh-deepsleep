@@ -1,6 +1,6 @@
 {
   "meta": {
-    "title": "深度睡眠",
+    "title": "deepsleep",
     "description": "在会话头部加入 live 开关、每会话 deepsleep 开关、睡眠按钮、五项疲劳指标和睡眠提示。睡眠时把知识与事件记忆写入 .deepsleep，将会话折叠成摘要并从中恢复。自动睡眠仅在 live 开关打开时运行。"
   }
 }
