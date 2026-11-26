@@ -6,7 +6,7 @@ A [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) bundle tha
 
 The bundle also tracks how tired the session looks and exposes that state in the session header, so you can decide when a sleep is worth it — or let the plugin decide for you.
 
-> Status: experimental (0.8.x). The fatigue thresholds are still being tuned against real sessions; see [Limitations](#limitations).
+> Status: experimental (0.9.x). The fatigue thresholds are still being tuned against real sessions; see [Limitations](#limitations).
 
 ## What it adds
 
@@ -16,6 +16,7 @@ The bundle also tracks how tired the session looks and exposes that state in the
 - **Five metrics** in the session header: `fatigue`, `alert`, `stayUp`, `sanity`, `drowsy`.
 - **Sleep prompt**: when the session looks drowsy, a dialog asks whether to sleep now or later (30-minute snooze).
 - **Composer freeze** while a sleep is in progress.
+- **Archive awareness**: sessions you archive in the workspace stop being candidates for sleep, and are picked up again when you unarchive them.
 
 Everything is driven by the Host plugin; no model calls are made by the plugin itself.
 
@@ -41,6 +42,20 @@ Failures are logged and the sleep is retried; nothing is deleted from the origin
 | `drowsy` | Fatigue plus `stayUp` relative to `alert`. Crossing its boundary triggers the sleep prompt. |
 
 The bars are normalized for display; the raw values are kept in the plugin state.
+
+`fatigue` also counts folds that DSH never reports. When a proxy rewrites a request (some routes compress the prompt before forwarding), the plugin compares the route it recorded at request time against the provider's reported prompt size on the response. A drop of at least 1024 tokens *and* at least 3% of the expected pressure, with no native compaction in flight, is treated as a compaction; smaller gaps are ignored so tokenizer and cache-count noise does not inflate the counter.
+
+## Archived sessions
+
+The plugin follows the workspace's own session archive, so archiving a conversation does not require touching the per-session switch.
+
+- Archiving moves the id from `activeSessions` to `archivedSessions`; unarchiving moves it back, so the per-session switch is already on when the session returns.
+- Archived sessions are skipped by the sleep tick, the sleep prompt, the sleep queue, and the header metrics.
+- Their KRD state (fatigue and friends) is kept, so a restored session resumes where it left off rather than starting from zero.
+- Config writes are serialized, so a fast archive → unarchive pair cannot apply the second change against the first change's stale arrays.
+- Archive and restore are driven by the `workspace/session-archived` and `workspace/session-unarchiving` events. If an event is missed (for example while the plugin was disabled), the periodic prune pass reconciles both arrays against the workspace registry.
+
+Archiving is not a rollback: a session that already slept stays summarized, and unarchiving does not undo the fold.
 
 ## Install
 
@@ -76,6 +91,7 @@ Not published yet. If it is published later, the same **Add plugin** entry accep
 | --- | --- | --- | --- |
 | `live` | boolean | `false` | Enables the automatic sleep tick. When off, sleep is manual only. |
 | `activeSessions` | string[] | `[]` | Session ids with the per-session `deepsleep` switch on. Managed by the header switch. |
+| `archivedSessions` | string[] | `[]` | Session ids archived in the workspace. Managed by the archive events; do not edit by hand. |
 
 ## Where data lives
 
@@ -87,7 +103,7 @@ Forgetting is probabilistic: event files older than 30 days may be deleted, and 
 
 ## Privacy
 
-The plugin makes no network requests and has no telemetry. Its prompts and memory files stay on your machine. Sleeping *does* rewrite the visible conversation into a summary — keep that in mind for sessions you intend to archive verbatim.
+The plugin makes no network requests and has no telemetry. Its prompts and memory files stay on your machine. Sleeping *does* rewrite the visible conversation into a summary — keep that in mind for sessions you want to keep verbatim. Archiving such a session stops future sleeps (see [Archived sessions](#archived-sessions)), but it does not restore a history that was already folded.
 
 ## Limitations
 
@@ -95,6 +111,7 @@ The plugin makes no network requests and has no telemetry. Its prompts and memor
 - A sleep waits for the agent to be idle and for compaction to finish; a busy session is not interrupted.
 - Sleeping costs one extra agent turn to write memory and one short turn to resume.
 - The forgetting and fatigue rules are heuristics with hard-coded boundaries (`SANITY_BOUNDARY` and `DROWSY_BOUNDARY` are still marked TODO in `index.js`).
+- Archive tracking depends on the workspace registry and its archive events. On a build that exposes neither, the plugin falls back to the old behaviour and archived sessions are simply not distinguished.
 - `.debug.log` grows next to the installed package until you delete it.
 
 ## Uninstall
