@@ -35,15 +35,23 @@ Failures are logged and the sleep is retried; nothing is deleted from the origin
 
 | Metric | Meaning |
 | --- | --- |
-| `fatigue` | Accumulates from net context compaction. Higher means the session has already been folded several times. |
+| `fatigue` | Accumulates from net compaction and from proxy-side compression. Higher means the session has already been folded several times. |
 | `alert` | Leaky integrator of token growth per turn; decays while the session is idle. Higher means the agent is still actively gaining context. |
 | `stayUp` | Increases late at night (local hour before 07:00), making sleep more likely. |
-| `sanity` | Combined score derived from fatigue and alert. When it falls below its boundary, the plugin starts considering sleep; with the context near full it forces one. |
+| `sanity` | Combined score derived from fatigue and alert. When it falls below its boundary, the plugin starts considering sleep; a nearly full context forces one, judged from the provider's reported prompt, with an estimate-only reading needing two consecutive ticks. |
 | `drowsy` | Fatigue plus `stayUp` relative to `alert`. Crossing its boundary triggers the sleep prompt. |
 
-The bars are normalized for display; the raw values are kept in the plugin state.
+The bars and numbers are normalized for display (0–100.0); the raw counts stay in the plugin state.
 
-`fatigue` also counts folds that DSH never reports. When a proxy rewrites a request (some routes compress the prompt before forwarding), the plugin compares the route it recorded at request time against the provider's reported prompt size on the response. A drop of at least 1024 tokens *and* at least 3% of the expected pressure, with no native compaction in flight, is treated as a compaction; smaller gaps are ignored so tokenizer and cache-count noise does not inflate the counter.
+`fatigue` also counts folds that DSH never reports. On every `assistant/message` the plugin compares the provider's reported prompt size (input + cacheRead + cacheWrite) against its own prediction: the previous prompt size plus the DSH surface growth since then, or the prediction recorded with a `request/header` when one exists.
+
+A single step's gap must first clear a dead band: more than 192 tokens, 0.2% of the prompt, and 5% of that step's growth. Below that it is treated as tokenizer or cache-count jitter. Gaps that clear the band are not charged immediately; they accumulate per session and are added to `fatigue` in one piece once they reach 3072 tokens (about 3% of a 100k window). Sustained compression that hides a few hundred tokens at a time is therefore still noticed instead of falling under a per-step gate. A gap in the other direction (the provider charged more than predicted) cancels part of the pending total, so jitter cannot ratchet the counter upward.
+
+A single fold is usually spread over several requests. Every charge that belongs to the same burst is divided by the prompt the burst started from, so splitting one fold across four requests no longer inflates the loss. A step that hides nothing closes the burst, and the next fold starts from its own prompt.
+
+Surface shrinkage from native compaction does not go through this path (it is already priced by `compaction/start|end`), and a successful sleep discards whatever is still pending along with the reset.
+
+The ratio between the provider's prompt and the DSH-side prediction is remembered per session too. When a request carries no provider usage, the context estimate is scaled by that absolute ratio (provider prompt ÷ DSH surface), so a compressed proxy does not look full merely because the local estimate is large.
 
 ## Archived sessions
 
@@ -83,7 +91,7 @@ Not published yet. If it is published later, the same **Add plugin** entry accep
 - Turn on the **live** toggle in the plugin settings to allow automatic sleep decisions. Leave it off to sleep only when you press the button.
 - Use the per-session `deepsleep` switch to opt a single conversation in or out.
 - Press `sleep` to run the workflow immediately. The session stays frozen until it finishes.
-- Expand the metrics frame to see the five raw values; hover the bars for the same information.
+- Expand the metrics frame to see all five values; the bars and numbers are normalized to 0–100.0.
 
 ## Configuration
 
@@ -110,7 +118,8 @@ The plugin makes no network requests and has no telemetry. Its prompts and memor
 - Web client only (`dsh.client.platform: "web"`).
 - A sleep waits for the agent to be idle and for compaction to finish; a busy session is not interrupted.
 - Sleeping costs one extra agent turn to write memory and one short turn to resume.
-- The forgetting and fatigue rules are heuristics with hard-coded boundaries (`SANITY_BOUNDARY` and `DROWSY_BOUNDARY` are still marked TODO in `index.js`).
+- The forgetting and fatigue rules are heuristics with hard-coded boundaries (`SANITY_BOUNDARY` and `DROWSY_BOUNDARY` are still marked TODO, and the provider-side dead band, flush threshold, and idle expiry are constants at the top of `index.js`).
+- Proxy-side compression is only visible once a provider usage report has anchored the session, so a fold that happens before the first report of a process is not counted. A single hidden step also has to wait until the pending loss reaches the flush threshold before it is charged.
 - Archive tracking depends on the workspace registry and its archive events. On a build that exposes neither, the plugin falls back to the old behaviour and archived sessions are simply not distinguished.
 - `.debug.log` grows next to the installed package until you delete it.
 

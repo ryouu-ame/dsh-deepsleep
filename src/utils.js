@@ -133,7 +133,7 @@ export function fatigueStep(states, id, tokenNum, delta) {
 // usage. One 64K-token turn is one unit; `alertDecay` supplies the leak.
 export function alertGrowth(states, id, tokens) {
   if (!Number.isFinite(tokens) || tokens <= 0) return
-  ensureState(states, id).alert += Math.trunc(tokens / 65536)
+  ensureState(states, id).alert += Math.trunc(tokens / 256) / 256
 }
 
 export function alertDecay(states, id) {

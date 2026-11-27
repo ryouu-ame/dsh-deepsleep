@@ -54,11 +54,35 @@ const CONTEXT_LOW = 0.6
 const CONTEXT_HARD = 0.95
 const CONTEXT_K = 0.5
 // Provider-side compression (bili or another request-rewriting proxy) has no
-// DSH session event. A drop below this floor is treated as tokenizer/cache
-// noise rather than information loss.
-const PROVIDER_DROP_MIN_TOKENS = 1024
-const PROVIDER_DROP_MIN_RATIO = 0.03
-
+// DSH session event, and it is usually applied in small pieces: at 10x
+// compression a typical +742-token step hides only ~668 tokens, which is far
+// below any per-event gate and under 1% of the prompt. Losses are therefore
+// accumulated per session and charged to fatigue in one piece when the bucket
+// fills, so many small rewrites are not each discarded as noise.
+// Below this deviation a step is tokenizer/cache jitter, not loss. The
+// relative floor keeps the gate meaningful as the window grows, and the growth
+// floor rejects steps that barely grew and so cannot have hidden much content.
+const PROVIDER_LOSS_NOISE_TOKENS = 192
+const PROVIDER_LOSS_NOISE_RATIO = 0.002
+const PROVIDER_LOSS_NOISE_GROWTH_RATIO = 0.05
+// Charge the bucket to fatigue once it holds about 3% of a 100k window; this
+// keeps the update granularity close to the old per-event gate while the
+// threshold now applies to the accumulated loss instead of a single step.
+const PROVIDER_LOSS_FLUSH_TOKENS = 3072
+// Fragments older than this are dropped: a loss seen ten minutes ago should not
+// be charged together with an unrelated burst after the pause.
+const PROVIDER_LOSS_IDLE_MS = 10 * 60 * 1000
+// `measure()` prices the DSH surface *before* a request-rewriting proxy (bili)
+// touches it, so under compression its number can be an order of magnitude
+// above what the provider charged. Above this disagreement only the provider's
+// prompt is trusted as a baseline; the DSH side contributes growth only.
+const CONTEXT_DISAGREE_RATIO = 3
+// Consecutive over-threshold ticks an estimate-only reading needs before the
+// context hard valve may fire. A provider-corroborated reading needs one: it is
+// the prompt the model actually received.
+const CONTEXT_HARD_VERIFY_TICKS = 2
+// A compression ratio this close to 1 is measurement noise, not a proxy.
+const PROVIDER_RATIO_EPSILON = 0.02
 const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
 
 const clamp01 = (value) => Math.min(1, Math.max(0, value))
@@ -170,6 +194,141 @@ function measureSurfaceTokens(ctx, session) {
     return 0
   }
 }
+
+/**
+ * Collect every context signal the runtime exposes for one session.
+ *
+ * The sources disagree under a request-rewriting proxy such as bili:
+ * `measure()` prices the DSH surface as DSH itself would send it, while
+ * `contextPressure()` is the prompt size the provider actually charged for the
+ * last request. The caller picks an effective value from `source` and logs all
+ * inputs, so a misjudgement can be traced back to the source that caused it.
+ *
+ * @param ctx - scope exposing `tokenMeter`.
+ * @param session - session whose surface and pressure are read.
+ * @param baseline - last `{ pressure, surface, ratio }` provider sample.
+ */
+function collectContextMetrics(ctx, session, baseline) {
+  const metrics = {
+    window: 0,
+    windowSource: 'none',
+    measureTotal: 0,
+    measurePrompt: 0,
+    outputTokens: 0,
+    surface: 0,
+    baselineKind: 'none',
+    provider: 0,
+    projected: 0,
+    growth: 0,
+    ratio: 0,
+    effective: 0,
+    source: 'none',
+    rewritten: false,
+    corroborated: false,
+    estimateRatio: 0,
+    disagrees: false,
+  }
+
+  try {
+    const measured = ctx.tokenMeter.measure(session)
+    const total = Number(measured?.totalTokens)
+    if (Number.isFinite(total) && total > 0) metrics.measureTotal = total
+    const surface = Number(measured?.surfaceTokens)
+    if (Number.isFinite(surface) && surface > 0) metrics.surface = surface
+    const kind = measured?.baseline?.kind
+    if (typeof kind === 'string') metrics.baselineKind = kind
+    // `measure()` settles on the provider's total, which includes the previous
+    // response. Occupancy is prompt-only, so that share must come back out.
+    const output = Number(measured?.baseline?.usage?.outputTokens)
+    if (Number.isFinite(output) && output > 0) metrics.outputTokens = output
+    metrics.measurePrompt = Math.max(0, metrics.measureTotal - metrics.outputTokens)
+  } catch {
+    // A metering failure must not be mistaken for an empty context.
+  }
+
+  try {
+    const pressure = ctx.tokenMeter.contextPressure?.(session)
+    const provider = Number(pressure?.pressureTokens)
+    if (Number.isFinite(provider) && provider > 0) metrics.provider = provider
+    // `contextPressure()` exposes only `pressureTokens` and `contextWindow`;
+    // the projection's `projectedTokens` is internal. Growth since our own
+    // sample reconstructs the same value, so it is computed below instead.
+    const window = Number(pressure?.contextWindow)
+    if (Number.isFinite(window) && window > 0) {
+      metrics.window = window
+      metrics.windowSource = 'request/context'
+    }
+  } catch {
+    // Builds without the context-pressure projection fall through to
+    // `requestContext()` for the window and to the estimate for the prompt.
+  }
+
+  if (metrics.window <= 0) {
+    try {
+      const window = Number(session?.requestContext?.()?.contextWindow)
+      if (Number.isFinite(window) && window > 0) {
+        metrics.window = window
+        metrics.windowSource = 'requestContext'
+      }
+    } catch {
+      // Leave the window unknown: the caller refuses to force sleep on it.
+    }
+  }
+
+  const ratio = Number(baseline?.ratio)
+  if (Number.isFinite(ratio) && ratio > 0) metrics.ratio = ratio
+
+  // `estimated` while a provider sample already exists is the fingerprint of a
+  // request-rewriting proxy: token-meter rejected the reported usage because it
+  // was smaller than its own pre-proxy surface price.
+  metrics.rewritten = metrics.baselineKind === 'estimated' && metrics.provider > 0
+
+  if (metrics.provider > 0) {
+    // Growth since the sampled request (idle sessions show ~0): the provider's
+    // prompt plus DSH-side movement is the occupancy of the next request.
+    const sampledSurface = Number(baseline?.surface)
+    if (Number.isFinite(sampledSurface) && sampledSurface > 0 && metrics.surface > 0) {
+      metrics.growth = Math.max(0, metrics.surface - sampledSurface)
+    }
+    metrics.effective = metrics.provider + metrics.growth
+    metrics.source = 'provider'
+    metrics.corroborated = true
+  } else if (metrics.measurePrompt > 0) {
+    // No provider sample yet. Correct the pre-proxy estimate by the last
+    // observed compression ratio when one is known.
+    if (metrics.ratio > 0 && metrics.ratio < 1) {
+      metrics.effective = metrics.measurePrompt * metrics.ratio
+      metrics.source = 'estimate-scaled'
+    } else {
+      metrics.effective = metrics.measurePrompt
+      metrics.source = 'estimate'
+    }
+  }
+
+  if (metrics.provider > 0 && metrics.measurePrompt > 0) {
+    metrics.estimateRatio = metrics.measurePrompt / metrics.provider
+    // A gap this wide is a request rewrite, not a metering wobble. It does not
+    // change the decision (the provider already wins) but it explains a log
+    // line whose estimate says "full" while the real prompt is nearly empty.
+    metrics.disagrees = metrics.estimateRatio >= CONTEXT_DISAGREE_RATIO
+  }
+
+  return metrics
+}
+
+/** One-line provenance for any context-driven decision. */
+const formatContextDetail = (metrics, occupancy) =>
+  `context ${occupancy.toFixed(3)} src=${metrics.source}` +
+  ` window=${metrics.window}(${metrics.windowSource})` +
+  ` provider=${Math.round(metrics.provider)}` +
+  ` measure=${Math.round(metrics.measurePrompt)}` +
+  ` surface=${Math.round(metrics.surface)}` +
+  ` growth=${Math.round(metrics.growth)}` +
+  ` kind=${metrics.baselineKind}` +
+  ` ratio=${metrics.ratio > 0 ? metrics.ratio.toFixed(3) : 'n/a'}` +
+  (metrics.estimateRatio > 0 ? ` est/provider=${metrics.estimateRatio.toFixed(2)}` : '') +
+  (metrics.disagrees ? ' disagree' : '') +
+  (metrics.rewritten ? ' rewritten' : '')
 
 function providerPromptTokens(usage) {
   if (!usage || typeof usage !== 'object') return 0
@@ -326,9 +485,18 @@ export async function apply(ctx) {
   // Provider-side compression is invisible to the DSH surface. These maps
   // compare the provider's reported prompt pressure against the pressure DSH
   // itself would predict after the previous assistant message.
-  const providerBaseline = new Map() // sessionId -> { pressure, surface, route }
+  const providerBaseline = new Map() // sessionId -> { pressure, surface, route, ratio }
   const providerPending = new Map() // sessionId -> { expected, route }
   const providerRoute = new Map() // sessionId -> latest request route
+  // Compression detected but not yet charged to fatigue. Small per-step losses
+  // are batched here so a proxy that rewrites every request in tiny pieces is
+  // still accounted for; the bucket is charged in one piece when it fills.
+  const providerLoss = new Map() // sessionId -> { tokens, steps, route, lastAt }
+  // Consecutive ticks a session has read at/above CONTEXT_HARD. Only consulted
+  // when the reading is estimate-only, so a proxy-inflated estimate cannot
+  // force a sleep on its first sample.
+  const contextHighTicks = new Map() // sessionId -> count
+  const contextHighSessions = new Set() // sessions already inside the band
   
   const DSH_HOME = process.env.DSH_HOME || join(homedir(), '.dsh')
   const stateObjUrl = pathToFileURL(
@@ -820,6 +988,9 @@ export async function apply(ctx) {
         // Only a successful internalization clears the accumulated fatigue.
         // Failed or aborted sleeps must remain eligible for a retry.
         dslUtils.reset(stateObj, sessionId)
+        // Fatigue restarts at zero, so the pending loss that was already
+        // accumulated before the sleep must not be charged again after waking.
+        providerLoss.delete(sessionId)
       } catch (error) {
         warn?.('[dsh-deepsleep] sleep failed', error)
       } finally {
@@ -873,10 +1044,19 @@ export async function apply(ctx) {
             providerBaseline.delete(id)
             providerPending.delete(id)
             providerRoute.delete(id)
+            providerLoss.delete(id)
           }
           for (const id of [...snoozeUntil.keys()]) {
             if (valid.has(id) && !isArchivedSession(id)) continue
             snoozeUntil.delete(id)
+          }
+          for (const id of [...contextHighTicks.keys()]) {
+            if (valid.has(id) && !isArchivedSession(id)) continue
+            contextHighTicks.delete(id)
+          }
+          for (const id of [...contextHighSessions]) {
+            if (valid.has(id) && !isArchivedSession(id)) continue
+            contextHighSessions.delete(id)
           }
           if (
             sleepPrompt &&
@@ -1192,30 +1372,67 @@ export async function apply(ctx) {
           const tickSanity = dslUtils.sanity(tickFatigue, tickAlert)
           const tickDrowsy = dslUtils.drowsy(tickFatigue, tickAlert, tickStayUp)
 
-          const contextWindow = (() => {
-            try {
-              const value = agent.session?.requestContext?.()?.contextWindow
-              return Number.isFinite(value) && value > 0 ? value : null
-            } catch {
-              return null
-            }
-          })()
-          const usedTokens = measureTokens(scope, agent.session)
+          // Occupancy comes from the token meter's multi-source view. Under a
+          // request-rewriting proxy the DSH-side `measure()` prices the
+          // pre-proxy surface, so only the provider-anchored value may force.
+          const metrics = collectContextMetrics(
+            scope,
+            agent.session,
+            providerBaseline.get(sessionId),
+          )
           const occupancy =
-            contextWindow == null ? 0 : clamp01(usedTokens / contextWindow)
+            metrics.window > 0 ? clamp01(metrics.effective / metrics.window) : 0
           const contextFactor = clamp01(
             (occupancy - CONTEXT_LOW) / (CONTEXT_HARD - CONTEXT_LOW),
           )
+          const detail = formatContextDetail(metrics, occupancy)
+          // The reading is written only where it changes something: on entering
+          // or leaving the pressure band, and on every decision branch below.
+          // A per-tick line grew the debug log by one line per session per
+          // minute while carrying no new information between crossings.
+          const inBand = occupancy >= CONTEXT_LOW
+          if (inBand && !contextHighSessions.has(sessionId)) {
+            contextHighSessions.add(sessionId)
+            trace(`sleepTick: context band for ${sessionId} (${detail})`)
+          } else if (!inBand && contextHighSessions.has(sessionId)) {
+            contextHighSessions.delete(sessionId)
+            trace(`sleepTick: context relaxed for ${sessionId} (${detail})`)
+          }
 
-          // Exactly full context is a hard safety valve. DSH normally
-          // compacts around 80%, so this should be rare, but a stalled or
-          // disabled compaction must not let the request fail outright.
-          if (contextWindow != null && occupancy >= CONTEXT_HARD) {
+          // Exactly full context is a hard safety valve. DSH normally compacts
+          // around 80%, so this should be rare, but a stalled or disabled
+          // compaction must not let the request fail outright. A hard reading
+          // fires at once only when the provider's own prompt corroborates it;
+          // a bare pre-proxy estimate must persist for several ticks, so one
+          // stale sample (e.g. after a proxy rewind) cannot force a sleep.
+          const overHard = metrics.window > 0 && occupancy >= CONTEXT_HARD
+          const hardTicks = overHard
+            ? (contextHighTicks.get(sessionId) ?? 0) + 1
+            : 0
+          if (overHard) contextHighTicks.set(sessionId, hardTicks)
+          else contextHighTicks.delete(sessionId)
+
+          if (
+            overHard &&
+            (metrics.corroborated || hardTicks >= CONTEXT_HARD_VERIFY_TICKS)
+          ) {
             if (sleepPrompt?.sessionId === sessionId) sleepPrompt = null
             trace(
-              `sleepTick: forcing sleep for ${sessionId} (context ${occupancy.toFixed(3)})`,
+              `sleepTick: forcing sleep for ${sessionId} (${detail}` +
+                ` ticks=${hardTicks}${metrics.corroborated ? '' : ' unverified'})`,
             )
             await sleep(sessionId)
+            continue
+          }
+
+          if (overHard) {
+            // Above the valve but not yet trustworthy: hold the probabilistic
+            // paths as well, since they would otherwise saturate on the same
+            // artifact.
+            trace(
+              `sleepTick: hard context awaiting corroboration for ${sessionId} ` +
+                `(${detail} ticks=${hardTicks})`,
+            )
             continue
           }
 
@@ -1229,11 +1446,11 @@ export async function apply(ctx) {
             )
             trace(
               `sleepTick: sanity ${tickSanity.toFixed(3)} signal ${sanitySignal.toFixed(3)} ` +
-                `context ${occupancy.toFixed(3)} p ${probability.toFixed(3)}`,
+                `${detail} p ${probability.toFixed(3)}`,
             )
             if (Math.random() < probability) {
               if (sleepPrompt?.sessionId === sessionId) sleepPrompt = null
-              trace(`sleepTick: forcing sleep for ${sessionId}`)
+              trace(`sleepTick: forcing sleep for ${sessionId} (${detail})`)
               await sleep(sessionId)
             }
             continue
@@ -1250,12 +1467,12 @@ export async function apply(ctx) {
           const probability = saturationProbability(drowsySignal, contextFactor)
           trace(
             `sleepTick: drowsy ${tickDrowsy.toFixed(3)} signal ${drowsySignal.toFixed(3)} ` +
-              `context ${occupancy.toFixed(3)} p ${probability.toFixed(3)}`,
+              `${detail} p ${probability.toFixed(3)}`,
           )
           if (Math.random() >= probability) continue
 
           sleepPrompt = { sessionId }
-          trace(`sleepTick: prompting sleep for ${sessionId}`)
+          trace(`sleepTick: prompting sleep for ${sessionId} (${detail})`)
         }
       } catch (error) {
         warn?.('[dsh-deepsleep] failed to run sleep tick', error)
@@ -1361,6 +1578,10 @@ export async function apply(ctx) {
             }
           }
 
+          // The compaction path already charged this loss; fragments pending in
+          // the provider bucket belong to a different mechanism and must not be
+          // charged across the boundary.
+          providerLoss.delete(ownerSessionId)
           notifyCompactionIdle(ownerSessionId)
           return
         }
@@ -1406,55 +1627,165 @@ export async function apply(ctx) {
           providerPending.delete(sessionId)
 
           const actual = providerPromptTokens(providerUsageFromEvent(event))
+          const baseline = providerBaseline.get(sessionId)
+          const surface = measureSurfaceTokens(scope, session)
+
+          // `request/header` is emitted for only a small minority of requests
+          // (tens of events across thousands of steps in a real session), so a
+          // comparison that waits for one misses almost every compression.
+          // Rebuild the prediction from our own baseline instead: the last
+          // prompt plus the DSH-side surface growth since then is what this
+          // request should have cost had nothing rewritten it.
+          const expectedFromHeader =
+            pending && Number.isFinite(pending.expected) && pending.expected > 0
+              ? pending.expected
+              : 0
+          // A shrinking surface is native compaction, already priced by the
+          // compaction/start|end handler. Comparing across it would count the
+          // same loss twice and would also read as a proxy drop.
+          const expectedFromBaseline =
+            baseline &&
+            Number.isFinite(baseline.pressure) &&
+            baseline.surface > 0 &&
+            surface >= baseline.surface
+              ? baseline.pressure + (surface - baseline.surface)
+              : 0
+          const expected = expectedFromHeader || expectedFromBaseline
+          const expectedSource = expectedFromHeader
+            ? 'header'
+            : expectedFromBaseline
+              ? 'baseline'
+              : 'none'
+
+          trace(
+            `provider: observe ${sessionId.slice(8, 16)} ` +
+              `expected ${Math.round(expected)}(${expectedSource}) ` +
+              `actual ${actual} delta ${Math.round(expected - actual)} ` +
+              `surface ${Math.round(surface)} ` +
+              `baseline ${Math.round(baseline?.pressure ?? 0)}/` +
+              `${Math.round(baseline?.surface ?? 0)}`,
+          )
+
           if (actual <= 0) {
             // Without provider usage there is no trustworthy anchor. Forget the
             // baseline rather than turning the next turn's growth into a false
-            // "drop".
+            // "drop". Pending loss cannot be charged without a denominator, so
+            // it is dropped too instead of leaking into a much later flush.
             providerBaseline.delete(sessionId)
+            providerLoss.delete(sessionId)
             return
           }
 
           const route = pending?.route ?? providerRoute.get(sessionId) ?? ''
-          if (
-            pending &&
+          // Compare only while the DSH surface is growing. A shrinking surface
+          // is native compaction, already priced by compaction/start|end; the
+          // bucket must not also absorb it.
+          const comparable =
+            expected > 0 &&
             !(activeCompactions.get(sessionId)?.size) &&
-            actual < pending.expected
-          ) {
-            const drop = Math.min(
-              pending.expected - actual,
-              pending.expected,
+            surface > 0 &&
+            surface >= (baseline?.surface ?? 0)
+          if (!comparable) {
+            providerLoss.delete(sessionId)
+          } else {
+            const growth = Math.max(0, surface - (baseline?.surface ?? 0))
+            const deviation = expected - actual
+            const noise = Math.max(
+              PROVIDER_LOSS_NOISE_TOKENS,
+              expected * PROVIDER_LOSS_NOISE_RATIO,
+              growth * PROVIDER_LOSS_NOISE_GROWTH_RATIO,
             )
-            const ratio = drop / pending.expected
+
+            const now = Date.now()
+            let loss = providerLoss.get(sessionId)
             if (
-              drop >= PROVIDER_DROP_MIN_TOKENS &&
-              ratio >= PROVIDER_DROP_MIN_RATIO
+              !loss ||
+              loss.route !== route ||
+              now - loss.lastAt > PROVIDER_LOSS_IDLE_MS
             ) {
-              // Native compaction is already accounted for by
-              // compaction/start|end. This branch is only for a request-side
-              // rewrite that leaves the DSH surface unchanged (e.g. bili).
+              loss = { tokens: 0, steps: 0, anchor: 0, route, lastAt: now }
+            }
+
+            if (deviation > noise) {
+              // Remember the prompt the fold started from. One burst of proxy
+              // compression usually spans several requests, and charging every
+              // stage against the already-shrunk prompt would overstate how
+              // much of the original context was lost.
+              if (loss.anchor === 0) loss.anchor = expected
+              loss.tokens += deviation
+              loss.steps += 1
+            } else if (deviation < -noise && loss.tokens > 0) {
+              // A step that grew more than predicted cancels pending loss:
+              // without this the bucket ratchets upward on symmetric jitter.
+              loss.tokens = Math.max(0, loss.tokens + deviation)
+              if (loss.tokens === 0) {
+                loss.steps = 0
+                loss.anchor = 0
+              }
+            } else {
+              // No material loss on this step, so any fold burst is over and
+              // the next one opens a fresh episode with its own denominator.
+              loss.tokens = 0
+              loss.steps = 0
+              loss.anchor = 0
+            }
+
+            if (loss.tokens >= PROVIDER_LOSS_FLUSH_TOKENS) {
+              // The bucket filled: charge everything accumulated in this burst,
+              // against the prompt the burst started from.
+              const denominator = loss.anchor > 0 ? loss.anchor : expected
               dslUtils.fatigueStep(
                 stateObj,
                 sessionId,
-                pending.expected,
-                drop,
+                denominator,
+                loss.tokens,
               )
               trace(
-                `provider: external compression for ${sessionId} ` +
-                  `expected ${Math.round(pending.expected)} actual ${actual} ` +
-                  `drop ${Math.round(drop)} (${(ratio * 100).toFixed(1)}%)`,
+                `provider: loss flush for ${sessionId} ` +
+                  `tokens ${Math.round(loss.tokens)} ` +
+                  `expected ${Math.round(denominator)}` +
+                  `(${loss.anchor > 0 ? 'burst' : expectedSource}) ` +
+                  `(${((loss.tokens / denominator) * 100).toFixed(1)}%) ` +
+                  `steps ${loss.steps}`,
               )
+              // Keep the burst anchor: the same fold may continue on the next
+              // request, and the denominator must not shrink under it.
+              loss.tokens = 0
+              loss.steps = 0
             }
+
+            loss.lastAt = now
+            providerLoss.set(sessionId, loss)
           }
 
-          const surface = measureSurfaceTokens(scope, session)
           if (surface <= 0) {
             providerBaseline.delete(sessionId)
             return
           }
+
+          // Persist how much the proxy compressed overall. The estimate branch
+          // multiplies `measure()`'s absolute prompt by this ratio, so it has
+          // to be absolute too: what the provider charged for the whole
+          // pre-proxy prompt, not this step's prediction-to-actual ratio. A
+          // ratio near 1 is ordinary growth/noise and is rounded up so the
+          // estimate branch keeps using the raw reading.
+          const observedRatio =
+            surface > 0 && actual > 0 ? Math.min(1, actual / surface) : 1
+          const compressionRatio =
+            observedRatio >= 1 - PROVIDER_RATIO_EPSILON ? 1 : observedRatio
+          if (compressionRatio < 1) {
+            trace(
+              `provider: compression ratio for ${sessionId} ` +
+                `ratio ${compressionRatio.toFixed(3)} ` +
+                `actual ${actual} surface ${surface}`,
+            )
+          }
+
           providerBaseline.set(sessionId, {
             pressure: actual,
             surface,
             route,
+            ratio: compressionRatio,
           })
           return
         }
